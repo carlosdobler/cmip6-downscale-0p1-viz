@@ -8,6 +8,7 @@ library(dplyr)
 library(tidyr)
 library(ggplot2)
 library(colorspace)
+library(ggtext)
 library(stringr)
 library(patchwork)
 library(lubridate)
@@ -165,6 +166,23 @@ load_vectors <- function() {
   list(admin = admin_sf, cities = pop_sf)
 }
 
+# Determine the ERA5-Land record's first/last year (metadata-only, cheap).
+# All daily_aggregates variable stores share the same time range, so a single
+# representative store (default: tas) is enough. This drives the valid
+# "Central Year" choices so the UI cannot request a 21-year window that
+# falls outside the ERA5 record (which xarray would otherwise silently clip
+# rather than error on).
+get_era5_year_range <- function(era5_store = VARS_CONFIG$tas$era5_store) {
+  era5_path <- str_glue("{BUCKET}/era5_land/daily_aggregates/{era5_store}")
+  ds <- xr$open_zarr(fs$get_mapper(era5_path), chunks = "auto")
+  t <- ds$time
+
+  c(
+    first_year = as.integer(t$dt$year$min()$values),
+    last_year = as.integer(t$dt$year$max()$values)
+  )
+}
+
 # Load full climate footprint (21 years centered on year_c)
 load_climate_footprint <- function(var_key, model_key, lon_c, lat_c, year_c) {
   v_cfg <- VARS_CONFIG[[var_key]]
@@ -172,8 +190,14 @@ load_climate_footprint <- function(var_key, model_key, lon_c, lat_c, year_c) {
 
   start_year <- year_c - 10
   end_year <- year_c + 10
-  start_date <- str_glue("{start_year}-01-01")
-  end_date <- str_glue("{end_year}-12-31")
+  # Use bare years ("1985", "2005") rather than explicit month-day bounds
+  # ("1985-01-01", "2005-12-31"). xarray resolves these against each
+  # source's own calendar, so this works whether the underlying data uses a
+  # standard/Gregorian calendar, a 365-day "noleap" calendar, or a 360-day
+  # calendar (e.g. UKESM1-0-LL). A literal "-12-31" end bound would error for
+  # a 360-day calendar, which has no 31st day in any month.
+  start_date <- as.character(start_year)
+  end_date <- as.character(end_year)
 
   # 1. Downscaled Data
   down_store_name <- str_glue(
@@ -331,8 +355,19 @@ plot_bias_map <- function(
   title,
   diff_units,
   diff_type,
-  vectors
+  vectors,
+  other_label
 ) {
+  # "Blue-Red 3" palette (201 steps) at 75% of the distance from the midpoint
+  # to each end: index 26 (blue) and 176 (red). Fixed values, not computed.
+  key_col_red <- "#AE4647"
+  key_col_blue <- "#3167BB"
+  # Geist Mono has no U+25A0 (square), so the squares are set in Montserrat
+  key_subtitle <- str_glue(
+    "<span style=\"color:{key_col_red};font-family:'Montserrat Medium';font-size:14pt\">&#9632;</span> = Downscaled is higher; ",
+    "<span style=\"color:{key_col_blue};font-family:'Montserrat Medium';font-size:14pt\">&#9632;</span> = {other_label} is higher"
+  )
+
   bbox <- sf::st_bbox(
     c(
       xmin = min(df_bias$longitude),
@@ -365,13 +400,13 @@ plot_bias_map <- function(
       oob = scales::squish,
       name = str_glue(" {diff_units}"),
       na.value = "transparent",
-      guide = guide_colorsteps(barheight = 0.6, barwidth = 18)
+      guide = guide_colorsteps(barheight = 0.6, barwidth = 16)
     ) +
     geom_path(
       data = fortify(vectors$admin),
       aes(X, Y, group = L),
       color = "#222222",
-      linewidth = 0.45
+      linewidth = 0.4
     ) +
     coord_equal(
       expand = F,
@@ -392,13 +427,14 @@ plot_bias_map <- function(
         color = "black",
         fill = "white",
         # fill = scales::alpha("white", 0.7),
-        size = 2,
+        size = 1.7,
         # stroke = 0.7
       ) +
       geom_label_repel(
         data = cities_df,
         aes(x = X, y = Y, label = NAME),
-        size = 3.2,
+        size = 3,
+        family = "Geist Mono",
         alpha = 0.7,
         # linewidth = 0
       )
@@ -407,28 +443,97 @@ plot_bias_map <- function(
   p +
     geom_point(
       aes(x = curr_lon, y = curr_lat),
-      shape = 3,
-      size = 5,
-      stroke = 1.3,
-      color = "#111111"
+      # shape = 3,
+      size = 10,
+      # stroke = 2.2,
+      color = "#f0e0e0",
+      alpha = 0.5
     ) +
-    labs(title = title, x = NULL, y = NULL) +
+    geom_point(
+      aes(x = curr_lon, y = curr_lat),
+      shape = 3,
+      size = 2,
+      stroke = 0.6,
+      color = "#0c0c0c"
+    ) +
+    labs(
+      title = title,
+      subtitle = key_subtitle,
+      x = NULL,
+      y = NULL
+    ) +
     theme(
-      # plot.title = element_text(face = "bold", hjust = 0.5, size = 13),
+      plot.title = element_text(family = "Geist Mono"),
+      plot.subtitle = element_markdown(
+        family = "Geist Mono",
+        hjust = 0,
+        size = rel(0.85)
+      ),
       legend.position = "bottom",
       legend.ticks = element_line(color = "white", linewidth = 1),
       legend.ticks.length = rel(0.6),
-      legend.title.position = "right"
+      legend.title.position = "right",
+      text = element_text(size = 10, family = "Geist Mono")
       # legend.key.width = unit(1.8, "cm"),
       # legend.key.height = unit(0.35, "cm")
     )
 }
 
 
+# Build a tidy tibble for a single source from its own xarray time
+# coordinate. Using xarray/cftime's `.dt` accessor (rather than converting
+# to an R Date) keeps this calendar-agnostic: it works correctly whether the
+# source uses a standard/Gregorian calendar, a 365-day "noleap" calendar, or
+# a 360-day calendar (e.g. UKESM1-0-LL) -- none of which R's Date class can
+# represent natively (e.g. there is no Date equivalent of "Feb 30"). Each
+# source keeps its own native time axis/length instead of being forced to
+# share one positional index with the others, which would otherwise let
+# dates silently drift out of sync whenever calendars/lengths differ.
+extract_source_series <- function(da, label) {
+  t <- da$time
+  month <- as.integer(t$dt$month$values)
+  day_of_year <- as.integer(t$dt$dayofyear$values)
+  is_leap <- as.logical(t$dt$is_leap_year$values)
+  calendar <- t$dt$calendar
+
+  # Native year length for this calendar, used to rescale day-of-year onto a
+  # common ~365-day axis so annual-cycle curves from different calendars
+  # overlay consistently (e.g. UKESM1-0-LL's day 360 should land near the
+  # same relative position as day 365 on a standard calendar).
+  days_in_year <- dplyr::case_when(
+    calendar == "360_day" ~ 360,
+    calendar %in% c("365_day", "noleap") ~ 365,
+    calendar %in% c("366_day", "all_leap") ~ 366,
+    calendar == "julian" ~ 365.25,
+    is_leap ~ 366,
+    TRUE ~ 365
+  )
+  # Round to an integer day bucket (1-365) so that group_by(source, doy) in
+  # plot_annual_cycle() correctly aggregates the same calendar day across all
+  # ~21 years, rather than treating each year's slightly different fractional
+  # doy_norm (which varies with is_leap/days_in_year) as a distinct group.
+  doy_norm <- pmin(round((day_of_year - 1) / days_in_year * 365 + 1), 365)
+
+  value <- as.numeric(da$values)
+  n_pts <- min(length(value), length(month))
+
+  tibble::tibble(
+    source = label,
+    month = month[1:n_pts],
+    doy = doy_norm[1:n_pts],
+    season = dplyr::case_when(
+      month[1:n_pts] %in% c(12, 1, 2) ~ "DJF",
+      month[1:n_pts] %in% c(3, 4, 5) ~ "MAM",
+      month[1:n_pts] %in% c(6, 7, 8) ~ "JJA",
+      month[1:n_pts] %in% c(9, 10, 11) ~ "SON"
+    ),
+    value = value[1:n_pts]
+  )
+}
+
 # Extract 21-year time series for single location into tidy tibble (< 5 ms)
 extract_point_data <- function(cache, lon, lat) {
   var_key <- cache$var_key
-  v_cfg <- VARS_CONFIG[[var_key]]
 
   # In-memory slice from precomputed DataArrays
   ts_down_da <- cache$sub_down$sel(
@@ -447,41 +552,20 @@ extract_point_data <- function(cache, lon, lat) {
     method = "nearest"
   )
 
-  v_down <- as.numeric(ts_down_da$values)
-  v_era5 <- as.numeric(ts_era5_da$values)
-  v_gcm <- as.numeric(ts_gcm_da$values)
-
-  # Unit conversions
+  # Unit conversions, applied to the xarray DataArrays (time coord untouched)
   if (var_key == "pr") {
-    v_down <- v_down * 86400
-    v_era5 <- v_era5 * 1000
-    v_gcm <- v_gcm * 86400
+    ts_down_da <- ts_down_da * 86400
+    ts_era5_da <- ts_era5_da * 1000
+    ts_gcm_da <- ts_gcm_da * 86400
   } else if (var_key == "rsds") {
-    v_era5 <- v_era5 / 86400
+    ts_era5_da <- ts_era5_da / 86400
   }
 
-  times <- as.Date(ts_down_da$time$values)
-  n_pts <- min(length(times), length(v_down), length(v_era5), length(v_gcm))
-
-  tibble::tibble(
-    date = times[1:n_pts],
-    doy = lubridate::yday(times[1:n_pts]),
-    month = lubridate::month(times[1:n_pts]),
-    season = dplyr::case_when(
-      month %in% c(12, 1, 2) ~ "DJF",
-      month %in% c(3, 4, 5) ~ "MAM",
-      month %in% c(6, 7, 8) ~ "JJA",
-      month %in% c(9, 10, 11) ~ "SON"
-    ),
-    Downscaled = v_down[1:n_pts],
-    `ERA5-Land` = v_era5[1:n_pts],
-    GCM = v_gcm[1:n_pts]
+  dplyr::bind_rows(
+    extract_source_series(ts_down_da, "Downscaled"),
+    extract_source_series(ts_era5_da, "ERA5-Land"),
+    extract_source_series(ts_gcm_da, "GCM")
   ) |>
-    tidyr::pivot_longer(
-      cols = c(Downscaled, `ERA5-Land`, GCM),
-      names_to = "source",
-      values_to = "value"
-    ) |>
     dplyr::mutate(
       source = factor(source, levels = c("Downscaled", "ERA5-Land", "GCM"))
     )
@@ -548,7 +632,8 @@ plot_annual_cycle <- function(df_point, var_key, units) {
     ) +
     theme(
       # plot.title = element_text(face = "bold", hjust = 0.5),
-      legend.position = "bottom"
+      legend.position = "bottom",
+      text = element_text(size = 10, family = "Geist Mono")
     ) +
     coord_cartesian(expand = F)
 }
@@ -641,7 +726,7 @@ plot_distributions <- function(df_point, var_key, units) {
         labs(
           title = s,
           x = units,
-          y = "P(X \u2265 x)",
+          y = NULL,
           color = "Source"
         )
     })
@@ -657,7 +742,11 @@ plot_distributions <- function(df_point, var_key, units) {
         guides = "collect",
         heights = c(1.5, 1, 1)
       ) &
-      theme(legend.position = "bottom")
+      theme(
+        legend.position = "bottom",
+        text = element_text(size = 10, family = "Geist Mono"),
+        plot.title = element_text(family = "Geist Mono")
+      )
   } else {
     p_ann <- ggplot(df_point, aes(x = value, color = source)) +
       stat_ecdf(geom = "step", linewidth = 0.85) +
@@ -682,7 +771,7 @@ plot_distributions <- function(df_point, var_key, units) {
         labs(
           title = s,
           x = units,
-          y = "Cumulative Probability",
+          y = NULL,
           color = "Source"
         )
     })
@@ -698,6 +787,10 @@ plot_distributions <- function(df_point, var_key, units) {
         guides = "collect",
         heights = c(1.5, 1, 1)
       ) &
-      theme(legend.position = "bottom")
+      theme(
+        legend.position = "bottom",
+        text = element_text(size = 10, family = "Geist Mono"),
+        plot.title = element_text(family = "Geist Mono")
+      )
   }
 }
