@@ -7,6 +7,10 @@ FOOTPRINT_CELLS <- 60
 GRID_RES <- 0.1
 MIN_CITY_POP <- 1000000
 
+# Number of dask threads used when reading zarr data (I/O-bound, so this can
+# exceed the number of CPU cores)
+DASK_NUM_WORKERS <- 8
+
 # Model registry
 MODELS_CONFIG <- list(
   "MPI-ESM1-2-HR" = list(
