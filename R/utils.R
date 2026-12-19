@@ -16,7 +16,16 @@ library(slider)
 library(ggrepel)
 
 # Ensure reticulate uses an ephemeral environment without hardcoding a virtualenv
-py_require(c("xarray", "gcsfs", "zarr", "dask", "numpy", "pandas", "scipy"))
+py_require(c(
+  "xarray",
+  "gcsfs",
+  "zarr",
+  "dask",
+  "numpy",
+  "pandas",
+  "scipy",
+  "cftime"
+))
 
 # Top-level Python modules and filesystem handle for daily zarr stores
 xr <- import("xarray", delay_load = TRUE)
